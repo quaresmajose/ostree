@@ -1799,6 +1799,19 @@ parse_os_release (const char *contents, const char *split)
   return ret;
 }
 
+/* Generate the boot efi app filename we will use in /boot/EFI/BOOT/ for this deployment.
+ */
+static char *
+bootefi_filename (OstreeSysroot *sysroot, const char* efiname, OstreeDeployment *deployment)
+{
+  guint index = ostree_deployment_get_index (deployment);
+
+  if (index == 0)
+    return g_strdup_printf ("%s.efi", efiname);
+  else
+    return g_strdup_printf ("%s-%d.efi", efiname, index);
+}
+
 /* Generate the filename we will use in /boot/loader/entries for this deployment.
  * The provided n_deployments should be the total number of target deployments (which
  * might be different from the cached value in the sysroot).
@@ -1874,6 +1887,13 @@ install_deployment_kernel (OstreeSysroot *sysroot, int new_bootversion,
   const char *bootcsum = ostree_deployment_get_bootcsum (deployment);
   g_autofree char *bootcsumdir = g_strdup_printf ("ostree/%s-%s", osname, bootcsum);
   g_autofree char *bootconfdir = g_strdup_printf ("loader.%d/entries", new_bootversion);
+  const char *bootefidir = "EFI/BOOT";
+  const char *bootefi_srcpath = "usr/lib/systemd/boot/efi";
+  g_autoptr(GHashTable) bootefi_bins = g_hash_table_new (g_str_hash, g_str_equal);
+  const char *bootefi_srcfiles[] = {"systemd-bootaa64.efi", "systemd-bootx64.efi"};
+  const char *bootefi_dstfiles[] = {"bootaa64", "bootx64"};
+  g_hash_table_insert (bootefi_bins, (gpointer)bootefi_srcfiles[0], (gpointer)bootefi_dstfiles[0]);
+  g_hash_table_insert (bootefi_bins, (gpointer)bootefi_srcfiles[1], (gpointer)bootefi_dstfiles[1]);
 
   if (!glnx_shutil_mkdir_p_at (sysroot->boot_fd, bootcsumdir, 0775, cancellable, error))
     return FALSE;
@@ -1883,6 +1903,13 @@ install_deployment_kernel (OstreeSysroot *sysroot, int new_bootversion,
     return FALSE;
 
   if (!glnx_shutil_mkdir_p_at (sysroot->boot_fd, bootconfdir, 0775, cancellable, error))
+    return FALSE;
+
+  if (!glnx_shutil_mkdir_p_at (sysroot->boot_fd, bootefidir, 0775, cancellable, error))
+    return FALSE;
+
+  glnx_autofd int bootefi_dfd = -1;
+  if (!glnx_opendirat (sysroot->boot_fd, bootefidir, TRUE, &bootefi_dfd, error))
     return FALSE;
 
   OstreeRepo *repo = ostree_sysroot_repo (sysroot);
@@ -1923,6 +1950,32 @@ install_deployment_kernel (OstreeSysroot *sysroot, int new_bootversion,
         }
     }
 
+  glnx_autofd int efi_dfd = glnx_opendirat_with_errno (deployment_dfd, bootefi_srcpath, TRUE);
+  if (efi_dfd >= 0)
+    {
+      GLNX_HASH_TABLE_FOREACH_IT (bootefi_bins, it, const char *, bootefi_srcfile, const char *, bootefi_dst)
+        {
+          g_autofree char *bootefi_file = bootefi_filename(sysroot, bootefi_dst, deployment);
+          if (fstatat (efi_dfd, bootefi_srcfile, &stbuf, 0) == 0)
+            {
+              if (!glnx_fstatat_allow_noent (bootefi_dfd, bootefi_file, &stbuf, 0,
+                                             error))
+                return FALSE;
+
+              /* Drop the old file */
+              if (errno != ENOENT)
+                {
+                  if (!glnx_shutil_rm_rf_at (bootefi_dfd, bootefi_file, cancellable, error))
+                    return FALSE;
+                }
+
+              if (!install_into_boot (repo, sepolicy, efi_dfd, bootefi_srcfile,
+                                      bootefi_dfd, bootefi_file, cancellable, error))
+                return FALSE;
+            }
+        }
+      glnx_close_fd (&efi_dfd);
+    }
   /* If we have an initramfs, then install it into
    * /boot/ostree/osname-${bootcsum} if it doesn't exist already.
    */
